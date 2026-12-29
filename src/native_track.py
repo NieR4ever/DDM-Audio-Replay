@@ -1,8 +1,10 @@
 """CE 1.1.5: prepend audio using the native ReplaySlider's own value domain."""
 import math
 import time
+import threading
+from contextlib import contextmanager
 
-from PySide6.QtCore import QBuffer, QEvent, QIODevice, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QSignalBlocker, Qt, QTimer, QUrl, QObject, Signal
 from PySide6.QtGui import QColor, QPainter, QFont, QFontMetricsF, QPixmap
 from PySide6.QtWidgets import QWidget, QStyle, QLabel
 from shiboken6 import isValid
@@ -122,6 +124,94 @@ class ReplayComments:
         self.events=[]
 
 
+class SpatialAudio(QObject):
+    """One local-only libmpv endpoint while playing the green timeline segment."""
+    positionChanged=Signal(int)
+    playbackStateChanged=Signal(object)
+    ended=Signal(bool)
+    clock=Signal(int)
+    state='connecting'
+    audio_channel=0
+    silent=False
+    _released=False
+
+    def __init__(self,track,spatial):
+        super().__init__(track)
+        self.tile=track.view.tile
+        self.spatial=spatial
+        self.player=None
+        self.ms=0
+        self.paused=True
+        self.level=None
+        self.muted=None
+        self.clock.connect(self.advance,Qt.QueuedConnection)
+        # A room replacement can destroy the entire slider before the next
+        # sync_tracks pass. The libmpv handle is not a QObject child.
+        self.destroyed.connect(lambda *_: self.stop())
+
+    def prepare(self,data):
+        import mpv
+        # Open media paused, with the output muted until the tile's volume and
+        # filter have been bound. No video output, stream URL or temporary file.
+        self.player=mpv.MPV(config=False,vo='null',vid='no',audio_channels='stereo',
+                            idle=True,pause=True,mute=True,input_default_bindings=False,
+                            ytdl=False,load_scripts=False)
+        @self.player.python_stream('replay.aac',size=len(data))
+        def stream():
+            for i in range(0,len(data),65536):yield data[i:i+65536]
+        @self.player.property_observer('time-pos')
+        def progress(_,value):
+            if value is not None and not self._released:
+                try:self.clock.emit(max(0,round(value*1000)))
+                except RuntimeError:pass
+        @self.player.event_callback('end-file')
+        def complete(event):
+            if not self._released:
+                try:self.ended.emit(event.data.reason!=0)
+                except RuntimeError:pass
+        if not self.spatial.bind_audio(self.tile,self):raise RuntimeError('No spatial output')
+        self.player.play(stream.stream_uri)
+
+    def advance(self,ms):
+        if not self._released:
+            self.ms=ms
+            self.positionChanged.emit(ms)
+
+    def position(self):return self.ms
+    def volume(self):return self.level if self.level is not None else -1.
+    def isMuted(self):return self.muted
+    def setMuted(self,value):
+        self.muted=value
+        self.player.mute=value
+    def setVolume(self,value):
+        self.level=value
+        # Match DD's linear amplitude slider on libmpv's cubic volume scale.
+        self.player.volume=100*value**(1/3)
+    def isPlaying(self):return not self.paused and not self._released
+    def pause(self):
+        from PySide6.QtMultimedia import QMediaPlayer
+        self.player.pause=True
+        self.paused=True
+        self.playbackStateChanged.emit(QMediaPlayer.PausedState)
+    def play(self):
+        from PySide6.QtMultimedia import QMediaPlayer
+        self.player.pause=False
+        self.paused=False
+        self.state='playing'
+        self.playbackStateChanged.emit(QMediaPlayer.PlayingState)
+    def stop(self):
+        if self._released:return
+        self._released=True
+        native,self.player=self.player,None
+        try:self.spatial.unbind_audio(self.tile,self)
+        except (AttributeError,RuntimeError):pass
+        if native is None:return
+        try:native.mute=True
+        except (RuntimeError,ValueError,AttributeError):pass
+        # Termination may wait for an audio driver. Do not block DD's GUI.
+        threading.Thread(target=native.terminate,daemon=True,name='ReplayAudioClose').start()
+
+
 class Track(QWidget):
     def __init__(self, owner, rid, view):
         super().__init__(view.slider)
@@ -133,6 +223,7 @@ class Track(QWidget):
         self.pieces = []
         self.player = self.output = self.buffer = None
         self.live = None
+        self.switching=False
         self.live_comments = None
         self.screen=None
         self.note = QLabel(view.tile.video)
@@ -235,8 +326,9 @@ class Track(QWidget):
 
     def seek(self, position):
         if self.origin is None or position>=self.boundary:
-            self.stop_audio()
-            self.original_seek(position)
+            with self.handoff():
+                self.stop_audio()
+                self.original_seek(position)
             return
         when=self.origin+position
         if self.pieces and position<self.pieces[0][0] and position==self.bar.minimum():
@@ -250,7 +342,24 @@ class Track(QWidget):
         if self.output.isMuted()!=muted:self.output.setMuted(muted)
         if abs(self.output.volume()-volume)>.0001:self.output.setVolume(volume)
 
-    def play(self,when):
+    @contextmanager
+    def handoff(self):
+        # Keep the live player muted across audio -> video -> audio. Otherwise
+        # a brief piece of the current livestream can leak between the two.
+        previous=self.switching
+        self.switching=True
+        try:yield
+        finally:
+            self.switching=previous
+            if not previous and not self.player and getattr(self.owner,'mute_hook',None):
+                history=self.view.in_history
+                if callable(history):history=history()
+                if not history:self.owner.wall._set_live_mute(self.rid,None)
+
+    def play(self,when,spatial=True):
+        with self.handoff():return self._play(when,spatial)
+
+    def _play(self,when,spatial):
         from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
         self.stop_audio()
         piece=next((p for p in self.owner.parts(self.rid)
@@ -263,22 +372,39 @@ class Track(QWidget):
         if history:self.view._return_to_live()
         self.owner.stop_audio()
         self.begin,self.end=when,piece['end']
-        player=self.player=QMediaPlayer(self)
-        self.output=QAudioOutput(player)
+        data=self.owner.audio_bytes(piece,when) if 'chunks' in piece else None
+        effect=getattr(self.owner.context.window,'_ddm_spatial_v1',None)
+        player=None
+        if (spatial and data and getattr(effect,'enabled',False) and callable(getattr(effect,'unbind_audio',None)) and
+                not getattr(self.view.tile,'audio_channel',0) and callable(getattr(effect,'bind_audio',None))):
+            endpoint=SpatialAudio(self,effect)
+            try:
+                endpoint.ended.connect(self.spatial_ended,Qt.QueuedConnection)
+                endpoint.prepare(data)
+                player=self.player=self.output=endpoint
+            except Exception as error:
+                endpoint.stop()
+                endpoint.deleteLater()
+                log=getattr(self.owner.context,'log',None)
+                if log:log('纯声音空间定位不可用，使用默认回放 · '+type(error).__name__)
+        if player is None:
+            player=self.player=QMediaPlayer(self)
+            self.output=QAudioOutput(player)
+            player.setAudioOutput(self.output)
+            player.mediaStatusChanged.connect(lambda status:self.finished(player) if status==QMediaPlayer.EndOfMedia else None)
+            player.errorOccurred.connect(lambda *_:self.failed(player))
         self.volume()
-        player.setAudioOutput(self.output)
-        player.mediaStatusChanged.connect(lambda status:self.finished(player) if status==QMediaPlayer.EndOfMedia else None)
-        player.errorOccurred.connect(lambda *_:self.failed(player))
-        if 'chunks' in piece:
-            self.buffer=QBuffer(player)
-            self.buffer.setData(self.owner.audio_bytes(piece,when))
-            self.buffer.open(QIODevice.ReadOnly)
-            player.setSourceDevice(self.buffer,QUrl('memory.aac'))
-        else:
-            item=self.owner.records[self.rid]
-            player.setSource(QUrl.fromLocalFile(item['path']))
-            player.setPosition(round((when-item['start'])*1000))
-            player.positionChanged.connect(lambda pos:self.finished(player) if pos>=(self.end-item['start'])*1000 else None)
+        if not isinstance(player,SpatialAudio):
+            if data is not None:
+                self.buffer=QBuffer(player)
+                self.buffer.setData(data)
+                self.buffer.open(QIODevice.ReadOnly)
+                player.setSourceDevice(self.buffer,QUrl('memory.aac'))
+            else:
+                item=self.owner.records[self.rid]
+                player.setSource(QUrl.fromLocalFile(item['path']))
+                player.setPosition(round((when-item['start'])*1000))
+                player.positionChanged.connect(lambda pos:self.finished(player) if pos>=(self.end-item['start'])*1000 else None)
         if self.player is not player:return False
         self.live=self.owner.context.window.players.get(self.view.tile)
         if getattr(self.owner,'mute_hook',None):
@@ -300,8 +426,17 @@ class Track(QWidget):
         player.play()
         return self.player is player
 
+    def spatial_ended(self,error):
+        player=self.sender()
+        if player is None or self.player is not player:return
+        if error:self.play(self.begin+player.position()/1000,spatial=False)
+        else:self.finished(player)
+
     def finished(self,player):
         if self.player is not player:return
+        with self.handoff():self.continue_playback()
+
+    def continue_playback(self):
         self.stop_audio()
         if self.owner.video_active(self.rid):
             # During placement CE may still be collecting its first clip. The

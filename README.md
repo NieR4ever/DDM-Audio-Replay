@@ -25,6 +25,8 @@ Windows | DD 监控室 CE 1.1.5 | MIT 开源
 
 想同步弹幕或高能提醒，可选装[弹幕浮窗历史 1.3.2+](https://github.com/NieR4ever/DDM-Danmaku-History)和[高能雷达 1.3.1+](https://github.com/NieR4ever/DDM-High-Energy-Radar)。
 
+启用[画面墙空间音频 1.1.0+](https://github.com/NieR4ever/DDM-Spatial-Audio)后，绿色纯音频段可以跟随所在直播格定位。回听时使用 DD 自带的 libmpv 播放内存中的预录声音，无需再请求直播流。未启用空间定位或播放器不可用时自动使用原有的 Qt 播放方式。
+
 ## 常见问题
 
 **为什么不是每一个直播间都有声音？** 仅支持平台提供纯音频的房间；不支持时跳过，路数是上限，不是保证值。
