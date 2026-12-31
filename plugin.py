@@ -126,6 +126,7 @@ class Plugin(api.Plugin):
                 # The live core may be created after off-wall replay has begun.
                 if self.wall._reviews.get(rid) is track.view:
                     self.wall._set_live_mute(rid,self.context.window.players.get(tile))
+                    track.sync_surface()
             pending=self.pending
             if pending and pending[0]==rid:
                 # Let the host finish installing the tile before entering replay.

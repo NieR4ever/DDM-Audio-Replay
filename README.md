@@ -6,7 +6,9 @@
 
 [下载最新版](https://github.com/NieR4ever/DDM-Audio-Replay/releases/latest) · [问题反馈](https://github.com/NieR4ever/DDM-Audio-Replay/issues) · [更新日志](CHANGELOG.md)
 
-Windows | DD 监控室 CE 1.1.5 | MIT 开源
+Windows | DD 监控室 CE 1.1.5 起，已适配 1.1.7 | MIT 开源
+
+在 DD 1.1.7 中，纯音频段和视频段共用本格的回放倍速。暂停时可以换档，追上直播后恢复正常速度。
 
 ![声音预录的纯音频回放](docs/sound-only.png)
 

@@ -62,6 +62,13 @@ def run():
         assert not owner.pool.ring.spans('42',310.)
         assert owner.seek_video('101',170) and ctx.window.calls==[10]
         assert not owner.seek_video('101',210)
+        rates=[]
+        track=N(player=N(setPlaybackRate=rates.append),rate=None,view=N(_speed=1.5))
+        m.native.Track.sync_speed(track)
+        m.native.Track.sync_speed(track)
+        track.view._speed=.75
+        m.native.Track.sync_speed(track)
+        assert rates==[1.5,.75]
         owner.on_unload();app.processEvents()
         report=dict(result='PASS',capacity=32,combined_anchor=True,native_seek_fixture=True)
     except Exception as exc:

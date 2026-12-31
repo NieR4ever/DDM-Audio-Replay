@@ -1,4 +1,4 @@
-"""CE 1.1.5: prepend audio using the native ReplaySlider's own value domain."""
+"""Prepend audio using CE's native ReplaySlider and per-tile playback rate."""
 import math
 import time
 import threading
@@ -188,6 +188,8 @@ class SpatialAudio(QObject):
         # Match DD's linear amplitude slider on libmpv's cubic volume scale.
         self.player.volume=100*value**(1/3)
     def isPlaying(self):return not self.paused and not self._released
+    def setPlaybackRate(self,rate):
+        if not self._released:self.player.speed=rate
     def pause(self):
         from PySide6.QtMultimedia import QMediaPlayer
         self.player.pause=True
@@ -226,23 +228,55 @@ class Track(QWidget):
         self.switching=False
         self.live_comments = None
         self.screen=None
-        self.note = QLabel(view.tile.video)
-        self.note.setAlignment(Qt.AlignCenter)
+        self.note = self.new_note()
         self.set_light(False)
         if hasattr(owner,'bind_track_theme'):owner.bind_track_theme(self)
-        self.note.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.note.hide()
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WA_NoSystemBackground)
         self.bar.valueChanged.disconnect(view.seek)
         self.bar.valueChanged.connect(self.seek)
         view.latest.clicked.connect(self.stop_audio)
+        self.speed_menu=getattr(view,'speed_menu',None)
+        self.rate=None
+        if self.speed_menu is not None:self.speed_menu.triggered.connect(self.sync_speed)
         self.bar.installEventFilter(self)
         view.tile.pause_button.installEventFilter(self)
         view._sync_slider = self.sync_slider
         self.old_tip = self.bar.toolTip()
         self.show()
         self.refresh()
+
+    def new_note(self):
+        note=QLabel(self.view.tile.video)
+        note.setAlignment(Qt.AlignCenter)
+        note.setAttribute(Qt.WA_TransparentForMouseEvents)
+        note.hide()
+        return note
+
+    def sync_surface(self):
+        video=self.view.tile.video
+        if not isValid(video):return
+        if not isValid(self.note) or self.note.parentWidget() is not video:
+            if isValid(self.note):self.note.deleteLater()
+            self.note=self.new_note()
+            self.set_light(self.light)
+        if self.screen is not None and (not isValid(self.screen) or self.screen.video is not video):
+            if isValid(self.screen):
+                self.screen.clear()
+                self.screen.deleteLater()
+            self.screen=None
+            if self.player:
+                self.screen=AudioScreen(video)
+                self.screen.begin()
+                if hasattr(self.view.tile,'raise_overlays'):self.view.tile.raise_overlays()
+
+    def sync_speed(self,*_):
+        # Both backends report media time. The comments and slider must not
+        # multiply that clock by the speed again.
+        rate=getattr(self.view,'_speed',1.)
+        if self.player and self.rate!=rate:
+            self.player.setPlaybackRate(rate)
+            self.rate=rate
 
     def set_light(self,light):
         self.light=light
@@ -263,6 +297,7 @@ class Track(QWidget):
         return False
 
     def refresh(self):
+        self.sync_surface()
         snap=self.view.snapshot
         # The host's offsets may be non-zero after trimming the oldest clip.
         if snap.clips:
@@ -290,6 +325,7 @@ class Track(QWidget):
                         self.bar.setEnabled(True)
                         self.bar.setMinimum(math.floor(self.pieces[0][0]))
                     if self.player:
+                        self.sync_speed()
                         current=self.begin+self.player.position()/1000
                         self.bar.setValue(round(current-self.origin))
                         self.volume()
@@ -369,7 +405,11 @@ class Track(QWidget):
             return False
         history=self.view.in_history
         if callable(history):history=history()
-        if history:self.view._return_to_live()
+        if history:
+            # CE resets speed on return to live. Here we stay in replay.
+            speed=getattr(self.view,'_speed',1.)
+            self.view._return_to_live()
+            if speed!=1 and hasattr(self.view,'_set_speed'):self.view._set_speed(speed)
         self.owner.stop_audio()
         self.begin,self.end=when,piece['end']
         data=self.owner.audio_bytes(piece,when) if 'chunks' in piece else None
@@ -417,12 +457,14 @@ class Track(QWidget):
             legacy=getattr(history,'replay_comments',None)
             comments=[(t,dict(kind='danmaku',room_id=self.rid,text=text))
                       for t,text in (legacy(self.rid,when,self.end) if legacy else [])]
+        self.sync_surface()
         if self.screen is None:self.screen=AudioScreen(self.view.tile.video)
         self.screen.begin()
         self.live_comments=ReplayComments(self.view.tile,comments,when)
         player.positionChanged.connect(self.live_comments.advance)
         player.playbackStateChanged.connect(lambda state:self.live_comments.pause(state==QMediaPlayer.PausedState)
                                             if self.player is player and self.live_comments else None)
+        self.sync_speed()
         player.play()
         return self.player is player
 
@@ -445,9 +487,12 @@ class Track(QWidget):
             if self.owner.seek_video(self.rid,point):return
             if any(p['kind']=='audio' and p['start']<=point<p['end'] and p['end']-point>.1
                    for p in self.owner.parts(self.rid)):
-                self.play(point)
+                if self.play(point):return
+        if hasattr(self.view,'_set_speed') and isValid(self.bar):self.view._set_speed(1)
 
     def message(self,text):
+        self.sync_surface()
+        if not isValid(self.note):return
         self.note.setText(text)
         self.note.adjustSize()
         self.note.show()
@@ -461,6 +506,7 @@ class Track(QWidget):
 
     def stop_audio(self,*_):
         player,self.player=self.player,None
+        self.rate=None
         if self.screen is not None and isValid(self.screen):self.screen.clear()
         if self.live_comments:
             self.live_comments.close()
@@ -478,6 +524,8 @@ class Track(QWidget):
         self.stop_audio()
         if self.screen is not None and isValid(self.screen):self.screen.deleteLater()
         if isValid(self.note):self.note.deleteLater()
+        if self.speed_menu is not None and isValid(self.speed_menu):
+            self.speed_menu.triggered.disconnect(self.sync_speed)
         if not isValid(self.bar):return
         self.view._sync_slider=self.sync
         self.bar.removeEventFilter(self)
